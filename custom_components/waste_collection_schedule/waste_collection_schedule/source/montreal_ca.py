@@ -87,6 +87,13 @@ MONTHS = {
     "December": 12,
 }
 
+WEEKOFMONTHS = {
+    "first": 1,
+    "second": 2,
+    "third": 3,
+    "fourth": 4,
+}
+
 MONTH_PATTERN = r"\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\b"
 
 LOGGER = logging.getLogger(__name__)
@@ -179,6 +186,36 @@ class Source:
     def parse_collection(self, source_type, schedule_message):
         """Parse GeoJSON from Info-Collecte data."""
         entries = []
+
+        # These happens specific days of the month
+        if re.search(
+            r"(?:takes place on the\s+(?:.*)|of the month)", schedule_message, re.IGNORECASE
+        ):
+            collection_day = None
+            for day in WEEKDAYS.keys():
+                if re.search(day, schedule_message, re.IGNORECASE):
+                    collection_day = WEEKDAYS[day]
+                    # Iterate through each month and day, and handle the "out of range" error
+                    for month in range(1, 13):
+                        for day in range(1, 32):
+                            try:
+                                date = datetime(datetime.now().year, month, day)
+                                if date.weekday() != collection_day:  # Tuesday has index 1
+                                    continue
+                                nth = ((date.day - 1) // 7) + 1
+                                for WEEKOFMONTH in WEEKOFMONTHS.keys():
+                                    if re.search(WEEKOFMONTH, schedule_message, re.IGNORECASE) and nth == WEEKOFMONTHS[WEEKOFMONTH]:
+                                        entries.append(
+                                            Collection(
+                                                date=date.date(),
+                                                t=source_type,
+                                                icon=ICON_MAP.get(source_type),
+                                            )
+                                )
+                            except ValueError:
+                                pass  # Skip if the day is out of range for the month
+            return entries
+
         # Searching for the weekday in the sentence
         collection_day = None
         for day in WEEKDAYS.keys():
