@@ -89,12 +89,19 @@ MONTHS = {
 
 WEEKOFMONTHS = {
     "first": 1,
+    "1st": 1,
     "second": 2,
+    "2nd": 2,
     "third": 3,
+    "3rd": 3,
     "fourth": 4,
+    "4th": 4,
+    "4rth": 4,
 }
 
 MONTH_PATTERN = r"\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\b"
+WEEKDAY_PATTERN = r"\b(?:Monday|Tuesday|Tuesay|Wednesday|Thursday|Friday|Saturday|Sunday)s?\b"
+ORDINAL_PATTERN = r"\b(?:first|1st|second|2nd|third|3rd|fourth|4th|4rth)\b"
 
 LOGGER = logging.getLogger(__name__)
 HOW_TO_GET_ARGUMENTS_DESCRIPTION = {
@@ -187,33 +194,24 @@ class Source:
         """Parse GeoJSON from Info-Collecte data."""
         entries = []
 
-        # These happens specific days of the month
-        if re.search(
-            r"(?:takes place on the\s+(?:.*)|of the month)", schedule_message, re.IGNORECASE
-        ):
-            collection_day = None
-            for day in WEEKDAYS.keys():
-                if re.search(day, schedule_message, re.IGNORECASE):
-                    collection_day = WEEKDAYS[day]
-                    # Iterate through each month and day, and handle the "out of range" error
-                    for month in range(1, 13):
-                        for day in range(1, 32):
-                            try:
-                                date = datetime(datetime.now().year, month, day)
-                                if date.weekday() != collection_day:  # Tuesday has index 1
-                                    continue
-                                nth = ((date.day - 1) // 7) + 1
-                                for WEEKOFMONTH in WEEKOFMONTHS.keys():
-                                    if re.search(WEEKOFMONTH, schedule_message, re.IGNORECASE) and nth == WEEKOFMONTHS[WEEKOFMONTH]:
-                                        entries.append(
-                                            Collection(
-                                                date=date.date(),
-                                                t=source_type,
-                                                icon=ICON_MAP.get(source_type),
-                                            )
-                                )
-                            except ValueError:
-                                pass  # Skip if the day is out of range for the month
+        # These happen on specific weekdays of the month, sometimes seasonally.
+        days = self._parse_monthly_weekdays(schedule_message)
+        if days:
+            explicit_days = self._parse_explicit_dates(schedule_message)
+            if re.search(
+                r"Collection days in 20\d\d", schedule_message, re.IGNORECASE
+            ) and explicit_days:
+                days = explicit_days
+            else:
+                days += explicit_days
+            for d in sorted(set(days)):
+                entries.append(
+                    Collection(
+                        date=d,
+                        t=source_type,
+                        icon=ICON_MAP.get(source_type),
+                    )
+                )
             return entries
 
         # Searching for the weekday in the sentence
@@ -358,6 +356,117 @@ class Source:
                 )
             )
         return entries
+
+    def _parse_year(self, schedule_message):
+        year = re.search(r"\b(20\d\d)\b", schedule_message)
+        if year:
+            return int(year.group(1))
+        return datetime.now().year
+
+    def _months_in_range(self, start, stop):
+        start_month = MONTHS[start.capitalize()]
+        stop_month = MONTHS[stop.capitalize()]
+        if start_month <= stop_month:
+            return range(start_month, stop_month + 1)
+        return list(range(start_month, 13)) + list(range(1, stop_month + 1))
+
+    def _parse_monthly_weekdays(self, schedule_message):
+        year = self._parse_year(schedule_message)
+        days = []
+        rule_pattern = (
+            rf"(?P<ordinals>{ORDINAL_PATTERN}(?:\s*(?:,|and)\s*{ORDINAL_PATTERN})*)"
+            rf"\s+(?P<weekday>{WEEKDAY_PATTERN})\s+of\s+(?:the|each)\s+month"
+        )
+        weekly_pattern = (
+            rf"every\s+(?P<weekday>{WEEKDAY_PATTERN})\s+of\s+"
+            r"(?:the|each)\s+month"
+        )
+
+        for match in re.finditer(rule_pattern, schedule_message, re.IGNORECASE):
+            ordinals = [
+                WEEKOFMONTHS[ordinal.lower()]
+                for ordinal in re.findall(
+                    ORDINAL_PATTERN, match.group("ordinals"), re.IGNORECASE
+                )
+            ]
+            self._add_weekdays_of_month(schedule_message, match, year, days, ordinals)
+
+        for match in re.finditer(weekly_pattern, schedule_message, re.IGNORECASE):
+            self._add_weekdays_of_month(
+                schedule_message,
+                match,
+                year,
+                days,
+                [1, 2, 3, 4, 5],
+            )
+
+        return days
+
+    def _add_weekdays_of_month(self, schedule_message, match, year, days, ordinals):
+        context = schedule_message[max(0, match.start() - 120) : match.start()]
+        month_range = list(range(1, 13))
+        seasonal_ranges = list(
+            re.finditer(
+                rf"(?:from|From)\s+({MONTH_PATTERN})\s+to\s+({MONTH_PATTERN})",
+                context,
+                re.IGNORECASE,
+            )
+        )
+        if seasonal_ranges:
+            season = seasonal_ranges[-1]
+            month_range = self._months_in_range(season.group(1), season.group(2))
+
+        weekday_name = match.group("weekday").rstrip("s")
+        weekday = next(
+            day_id
+            for day_name, day_id in WEEKDAYS.items()
+            if day_name.lower() == weekday_name.lower()
+        )
+
+        for month in month_range:
+            for day in range(1, 32):
+                try:
+                    date = datetime(year, month, day)
+                except ValueError:
+                    continue
+                nth = ((date.day - 1) // 7) + 1
+                if date.weekday() == weekday and nth in ordinals:
+                    days.append(date.date())
+
+    def _parse_explicit_dates(self, schedule_message):
+        days = []
+        year = self._parse_year(schedule_message)
+        explicit_sections = []
+
+        for section in re.finditer(
+            r"(?:Additional collections?|Collection days in 20\d\d)(.*?)"
+            r"(?:Hours|Deposit|Take out|Place|The materials|$)",
+            schedule_message,
+            re.IGNORECASE,
+        ):
+            explicit_sections.append(section.group(1))
+
+        for section in explicit_sections:
+            current_month = None
+            section_year = year
+            tokens = re.findall(
+                rf"{MONTH_PATTERN}|20\d\d|\d{{1,2}}(?:st|nd|rd|th|rth)?",
+                section,
+                re.IGNORECASE,
+            )
+            for token in tokens:
+                if re.fullmatch(MONTH_PATTERN, token, re.IGNORECASE):
+                    current_month = MONTHS[token.capitalize()]
+                elif re.fullmatch(r"20\d\d", token):
+                    section_year = int(token)
+                elif current_month:
+                    day = int(re.match(r"\d+", token).group(0))
+                    try:
+                        days.append(datetime(section_year, current_month, day).date())
+                    except ValueError:
+                        pass
+
+        return days
 
     def get_data_by_source(self, source_type, url):
         # Get waste collection zone by longitude and latitude
